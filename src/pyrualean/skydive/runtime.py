@@ -1,4 +1,5 @@
 # Copyright 2026 PyRUA-Lean Contributors. Licensed under the Apache License, Version 2.0.
+# Modified in the linus106-bit fork (2026-12): key-jog controls and an optional System 2 reviewer.
 """Run Skydive against the native Robot instance already owned by a PyRUA host."""
 
 from __future__ import annotations
@@ -7,6 +8,7 @@ import ast
 import inspect
 import json
 import math
+import os
 import time
 from collections import Counter
 from dataclasses import fields, is_dataclass, replace
@@ -25,6 +27,8 @@ from ..prompt import TaskCard, _public_members, api_reference
 from .hud_canvas import SIZE, HudCanvas, i420
 from .sim_pipe import SimPipe, send_feedback, send_instruction
 from .step_video import StepVideo, record_video
+from .system2 import INSTRUCTION as SYSTEM2_INSTRUCTION
+from .system2 import System2, advice
 
 # These are carried by the video track or are local to the host, never text tools.
 _MEDIA = {"image", "show", "artifact", "world_map"}
@@ -139,6 +143,30 @@ _NOOP_KEYS = {
 }
 
 
+# Key jog: discrete, screen-aligned end-effector steps for fine alignment.
+JOG_XY_M = 0.02
+JOG_Z_M = 0.01
+JOG_YAW_DEG = 15.0
+_JOG_KEYS = {}
+for _names, _move in (
+    (("left", "arrowleft", "arrow_left", "leftarrow", "j"), ("screen", (-1, 0))),
+    (("right", "arrowright", "arrow_right", "rightarrow", "l"), ("screen", (1, 0))),
+    (("up", "arrowup", "arrow_up", "uparrow", "i"), ("screen", (0, -1))),
+    (("down", "arrowdown", "arrow_down", "downarrow", "k"), ("screen", (0, 1))),
+    (("pageup", "page_up", "pgup", "prior", "r"), ("z", JOG_Z_M)),
+    (("pagedown", "page_down", "pgdn", "next", "f"), ("z", -JOG_Z_M)),
+    (("[", "bracketleft", "z"), ("yaw", JOG_YAW_DEG)),
+    (("]", "bracketright", "x"), ("yaw", -JOG_YAW_DEG)),
+):
+    for _name in _names:
+        _JOG_KEYS[_name] = _move
+
+
+def _unit2(v):
+    n = math.hypot(v[0], v[1])
+    return None if n < 0.2 else (v[0] / n, v[1] / n)
+
+
 def _axis(command, key, current, extent):
     value = command.get(key)
     if value is None:
@@ -230,10 +258,23 @@ def _fit_session_context(prompt: str, max_bytes: int = 29_500) -> str:
     return raw[start:].decode("utf-8", "ignore")
 
 
+def _jog_arm(arms):
+    return "right" if "right" in arms else arms[0]
+
+
 def _shortcuts(cls):
     left = "Q/A left open/close; " if "left" in cls.ARMS else ""
     home = "both" if len(cls.ARMS) == 2 else "right"
-    return f"{left}E/D right open/close; H home('{home}'); S state"
+    arm = _jog_arm(cls.ARMS)
+    return (
+        f"{left}E/D right open/close; H home('{home}'); S state. "
+        f"Jog keys move the {arm} grasp point one step and keep the gripper command (a held object stays held), "
+        "aligned to the cam_head image: Left/Right arrows (or J/L) "
+        f"{JOG_XY_M * 100:.0f} cm towards the image's left/right; Up/Down arrows (or I/K) "
+        f"{JOG_XY_M * 100:.0f} cm towards the image's top/bottom; PageUp/PageDown (or R/F) "
+        f"{JOG_Z_M * 100:.0f} cm up/down; [ / ] (or Z/X) turn the gripper {JOG_YAW_DEG:.0f} deg "
+        "about its pointing direction (yaw +/-)"
+    )
 
 
 def build_instruction(
@@ -264,6 +305,9 @@ def build_instruction(
         f"1280x720 RGB (left,top,width,height): {layout}.\n"
         "computer.click(x,y): measure surface XYZ in metres at the displayed pixel. "
         f"computer.press: {_shortcuts(cls)}.\n"
+        "Use computer.text move_to for long moves. For the last few centimetres (lining up a grasp, "
+        "a knob, a handle, a drawer or a placement, or after BLOCKED) jog with keys and check the "
+        "wrist camera after every press; turn a grasped knob in several jog turns, not one large turn.\n"
         "computer.text: send exactly one primitive per command (max_calls=1), without Enter. Use literals only "
         "(-1 open, +1 close, 0 keep only for move_to). Example: robo.state(). "
         "The read-only task property is called as task(). No Python code or media calls; "
@@ -300,6 +344,11 @@ class SkydiveRuntime:
         self.cursor = (SIZE[0] // 2, SIZE[1] // 2)
         self.tool_names = ", ".join(self.tools)
         self.calls = Counter()
+        self._screen_axes_cache = None
+        self.system2 = None
+        self.max_turns = None
+        self.reviewed_at = 0.0
+        self.steps_left = None
 
     @property
     def stopped(self):
@@ -312,14 +361,39 @@ class SkydiveRuntime:
 
     def instruction(self, task=None, *, card=None, max_turns=None, episode_end="finish"):
         self.task_text = card.task_language if card is not None else task or self.task_text
-        return build_instruction(
+        text = build_instruction(
             type(self.robo), card, task=self.task_text, max_turns=max_turns, episode_end=episode_end
         )
+        return f"{text}\n{SYSTEM2_INSTRUCTION}" if self.system2 else text
+
+    def _images(self):
+        step = self.state["step"]
+        return {cam: self.robo.image(cam, step=step) for cam in self.hud.cameras}
 
     def frame(self):
-        step = self.state["step"]
-        images = {cam: self.robo.image(cam, step=step) for cam in self.hud.cameras}
-        return self.hud.render(images)
+        return self.hud.render(self._images())
+
+    def enable_system2(self, out_dir, max_turns):
+        self.max_turns = max_turns
+        head = self._images()["cam_head"]
+        self.system2 = System2(self.task_text, self.shortcuts, out_dir, start_head=np.asarray(head))
+
+    def _review(self, trigger):
+        images = self._images()
+        wrist = next(cam for cam in images if "wrist" in cam)
+        left = self.steps_left if self.steps_left is not None else "unknown"
+        budget = f"{left} simulation steps (a jog costs 3-5, a long move about 18)"
+        if self.max_turns:
+            budget += f", {self.max_turns - self.turns - 1} commands"
+        record = self.system2.review(
+            trigger,
+            head=np.asarray(images["cam_head"]),
+            wrist=np.asarray(images[wrist]),
+            screen=np.asarray(self.hud.render(images)),
+            budget=budget,
+        )
+        self.reviewed_at = time.monotonic()
+        return record
 
     def _move_cursor(self, command):
         x = _axis(command, "x", self.cursor[0], SIZE[0])
@@ -353,6 +427,8 @@ class SkydiveRuntime:
                     raise ValueError(f"no {arm} gripper")
                 command = self.robo.OPEN if key in ("q", "e") else self.robo.CLOSE
                 return "set_gripper", dict(arm=arm, gripper=command)
+            if key in _JOG_KEYS:
+                return "jog", {"key": key}
             if key in _NOOP_KEYS:
                 return None, {"gesture": f"press:{key}"}
         if kind == "computer.ink":
@@ -361,9 +437,56 @@ class SkydiveRuntime:
             return None, {"gesture": kind}
         raise ValueError(f"unsupported action {kind!r}; use click, press or text")
 
+    def _screen_axes(self):
+        """Unit table-plane directions of the cam_head image's right and down."""
+        if self._screen_axes_cache is None:
+            right = down = None
+            try:
+                meta = self.robo.camera_meta("cam_head")
+                ext = np.asarray(meta["extrinsic_matrix"], dtype=float)
+                # Camera-to-world; the camera looks down its -z with +y up.
+                right = _unit2(ext[:3, 0])
+                down = _unit2(-ext[:3, 1])
+            except Exception:  # noqa: BLE001 - fall back to the LIBERO head-camera layout
+                pass
+            if right is None or down is None:
+                right, down = (-1.0, 0.0), (0.0, 1.0)
+            self._screen_axes_cache = (right, down)
+        return self._screen_axes_cache
+
+    def _jog(self, key):
+        kind, amount = _JOG_KEYS[key]
+        arm = _jog_arm(self.robo.ARMS)
+        st = _plain(self.robo.state())[arm]
+        tcp = list(st["tcp_pos"])
+        info = {"key": key, "arm": arm}
+        if kind == "yaw":
+            yaw = ((st["yaw"] + amount + 180.0) % 360.0) - 180.0
+            result = self.tools["move_to"](xyz=tcp, arm=arm, gripper=0, yaw=yaw)
+            info.update(turn_deg=amount, yaw_from=round(st["yaw"], 1), yaw_to=round(yaw, 1))
+        else:
+            if kind == "z":
+                delta = [0.0, 0.0, amount]
+            else:
+                right, down = self._screen_axes()
+                sx, sy = amount
+                delta = [JOG_XY_M * (sx * right[i] + sy * down[i]) for i in (0, 1)] + [0.0]
+            target = [tcp[i] + delta[i] for i in range(3)]
+            result = self.tools["move_to"](xyz=target, arm=arm, gripper=0, path="line")
+            info.update(delta_m=[round(d, 4) for d in delta])
+        value = _plain(result)
+        if isinstance(value, dict):
+            value["jog"] = info
+        return value
+
     def _execute(self, name, args):
         self.last = name
         self.calls[name] += 1
+        if name == "jog":
+            try:
+                return self._jog(**args)
+            finally:
+                self.state = _plain(self.robo.state())
         if name == "finish":
             self.finish = _finish(**args)
             return self.finish
@@ -378,13 +501,16 @@ class SkydiveRuntime:
             if name not in ("task", "locate", "segment", "back_project"):
                 self.state = _plain(self.robo.state())
 
-    def dispatch(self, msg, pipe, *, finish_only=False):
+    def dispatch(self, msg, pipe, *, finish_only=False, stale=False):
         """Acknowledge each ready ID once. Rust owns delivery deduplication."""
         cid = msg["command_id"]
         response = dict(type="pyrua.result", command_id=cid, results=[])
         self.last, self.status = "input", "ERROR"
+        over = finish_only or self.stopped
         try:
             command = msg["command"]
+            if stale:
+                raise ValueError("ignored: sent before the System 2 review arrived; read it and act again")
             text = command.get("text") if command["type"] == "computer.text" else None
             if isinstance(text, str) and text.lstrip().startswith("finish"):
                 name, args = parse_call(text, {"finish": _finish})
@@ -407,6 +533,20 @@ class SkydiveRuntime:
                     isinstance(value, dict) and (value.get("success") or value.get("done"))
                 ):
                     self._ended = True
+                if self.system2 is not None:
+                    self.system2.note(command, name, self.status, value)
+                    if isinstance(value, dict) and value.get("step_limit") and value.get("step") is not None:
+                        self.steps_left = value["step_limit"] - value["step"]
+                    over = over or self._ended or bool(self.state.get("truncated"))
+                    trigger = "finish" if name == "finish" else "stuck" if self.system2.stuck else None
+                    if trigger and not over and self.system2.available:
+                        record = self._review(trigger)
+                        if record.get("error"):
+                            response["system2_error"] = record["error"]
+                        elif record["verdict"] == "failure":
+                            response["system2"] = advice(record)
+                            if trigger == "finish":
+                                self.finish, self.status = None, "REJECTED"
         except EpisodeFinished as exc:
             self._ended = True
             self.status = "TRUNCATED"
@@ -451,6 +591,7 @@ def _listen(pipe, queue):
         while True:
             packet = pipe.read()
             if packet["kind"] == "action":
+                packet["received_at"] = time.monotonic()
                 queue.put(packet)
     except EOFError:
         queue.put(None)
@@ -558,7 +699,8 @@ def _interact(runtime, pipe, video, output, prompt, context, deadline, max_turns
                 if isinstance(msg, Exception):
                     raise msg
                 before = time.monotonic()
-                reply = runtime.dispatch(msg, pipe, finish_only=finish_only)
+                stale = msg.get("received_at", before) < runtime.reviewed_at
+                reply = runtime.dispatch(msg, pipe, finish_only=finish_only, stale=stale)
                 activity = time.monotonic()
                 reply.update(start_t=before - video.start, t=activity - video.start)
                 turns.append(
@@ -602,6 +744,10 @@ def run_skydive_agent(
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
     runtime = SkydiveRuntime(robo, should_stop=should_stop)
+    if os.environ.get("PYRUA_SYSTEM2") == "codex":
+        if card is not None:
+            runtime.task_text = card.task_language
+        runtime.enable_system2(output, max_turns)
     prompt = runtime.instruction(card=card, max_turns=max_turns, episode_end=episode_end)
     context = _fit_session_context(prompt)
     cfg_path = output / "skydive_session_config.json"
@@ -648,4 +794,5 @@ def run_skydive_agent(
         errors=[],
         tool_calls=dict(runtime.calls),
         tool_turns=runtime.turns,
+        **({"system2": runtime.system2.reviews} if runtime.system2 else {}),
     )
