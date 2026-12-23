@@ -1,5 +1,6 @@
 # Copyright 2026 PyRUA-Lean Contributors. Licensed under the Apache License, Version 2.0.
-# Modified in the linus106-bit fork (2026-12): key-jog controls and an optional System 2 reviewer.
+# Modified in the linus106-bit fork (2026-12): key-jog controls, keys-only and
+# button-panel modes, and an optional System 2 reviewer.
 """Run Skydive against the native Robot instance already owned by a PyRUA host."""
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from ..episode_end import EPISODE_OVER_NOTICE, check_episode_end
 from ..harness import render_card
 from ..hosts.common import capture_steps
 from ..prompt import TaskCard, _public_members, api_reference
-from .hud_canvas import SIZE, HudCanvas, i420
+from .hud_canvas import SIZE, HudCanvas, PanelCanvas, i420
 from .sim_pipe import SimPipe, send_feedback, send_instruction
 from .step_video import StepVideo, record_video
 from .system2 import INSTRUCTION as SYSTEM2_INSTRUCTION
@@ -162,6 +163,19 @@ for _names, _move in (
         _JOG_KEYS[_name] = _move
 
 
+# Restricted modes (PYRUA_SKYDIVE_CONTROL=keys or gui): no coordinates, so long moves need a coarse step.
+CONTROLS = ("full", "keys", "gui")
+BIG_JOG_M = 0.10
+_BIG_JOG_KEYS = {
+    "4": ("screen", (-1, 0)),
+    "6": ("screen", (1, 0)),
+    "8": ("screen", (0, -1)),
+    "2": ("screen", (0, 1)),
+    "9": ("z", BIG_JOG_M),
+    "3": ("z", -BIG_JOG_M),
+}
+
+
 def _unit2(v):
     n = math.hypot(v[0], v[1])
     return None if n < 0.2 else (v[0] / n, v[1] / n)
@@ -209,7 +223,11 @@ def _xyz(point):
     return None
 
 
-def _result(name, result):
+#: A full open that leaves the fingers less open than this did not let go: BLOCKED, not SUCCESS.
+OPENED = 0.9
+
+
+def _result(name, result, args=None):
     """Keep transport success separate from the measured motion and benchmark verdict."""
     if not isinstance(result, dict):
         return "SUCCESS", None
@@ -221,6 +239,9 @@ def _result(name, result):
         return "BLOCKED", None
     if name == "set_gripper" and result.get("commanded") == "closed" and result.get("holding") is False:
         return "EMPTY", None
+    if name == "set_gripper" and result.get("commanded") == "open" and (args or {}).get("opening") is None:
+        if result.get("opening", 1.0) < OPENED:
+            return "BLOCKED", None
     if result.get("ik_error") or any(result.get(k) is False for k in ("ok", "found", "reached")):
         return "MISSED", None
     if name in ("back_project", "locate"):
@@ -277,6 +298,64 @@ def _shortcuts(cls):
     )
 
 
+_LOOK = (
+    "Approach with big steps while high above the objects, then use small steps. The head camera looks at the "
+    "table at an angle, so a raised gripper does not appear above the point it is over: use the wrist camera "
+    "to centre the target between the fingers, go down, and check again. Turn a grasped knob in several turns. "
+    "A motion spends native actions: about 3-5 for a small step, more for a big one.\n"
+    "computer.text is only for task() and finish(...), without Enter.\n"
+    "Read input.text.append JSON (pyrua.result, command_id, results, state). Wait for feedback before the next "
+    "action. Replan after ERROR, BLOCKED, MISSED, EMPTY or TRUNCATED. SUCCESS means the input worked, not that "
+    "the task is solved. Ink only annotates.\n"
+)
+
+
+def _panel_controls(cls):
+    layout = "; ".join(f"{cam}={rect}" for cam, rect in PanelCanvas(cls.CAMERAS).slots.items())
+    return (
+        f"# Skydive controls: {cls.NAME}, BUTTON PANEL\n"
+        "This replaces any earlier description of the controls. The robot is driven only by clicking the buttons "
+        "drawn in the panel at the bottom of the screen with computer.click. Clicking a camera image does nothing "
+        "and measures nothing. computer.press and every computer.text primitive (move_to, locate, segment, "
+        "back_project, set_gripper, ...) are disabled and return ERROR. You cannot measure or send coordinates of "
+        "the scene: look at the video, choose a direction, click one button, look again.\n"
+        f"Only these arms and cameras exist on this station: ARMS={cls.ARMS!r}; "
+        f"1280x720 RGB (left,top,width,height): {layout}; the panel is below them.\n"
+        "Buttons (one click per command; directions are those of the cam_head image):\n"
+        f"- MOVE BIG: four arrows, {BIG_JOG_M * 100:.0f} cm. MOVE SMALL: four arrows, {JOG_XY_M * 100:.0f} cm.\n"
+        f"- RAISE / LOWER: {BIG_JOG_M * 100:.0f} cm or {JOG_Z_M * 100:.0f} cm up / down.\n"
+        f"- TURN: {JOG_YAW_DEG:.0f} deg about the gripper's pointing direction (yaw +/-).\n"
+        "- OPEN GRIPPER, CLOSE GRIPPER, HOME.\n"
+        "Moves keep the gripper command, so a held object stays held. LAST BUTTON shows what was pressed and how "
+        "it ended.\n"
+        f"{_LOOK}"
+    )
+
+
+def _keys_only_controls(cls, layout):
+    left = "Q/A open/close the left gripper; " if "left" in cls.ARMS else ""
+    arm, cm = _jog_arm(cls.ARMS), BIG_JOG_M * 100
+    return (
+        f"# Skydive controls: {cls.NAME}, KEYS ONLY\n"
+        "This replaces any earlier description of the controls. In this episode the robot is driven with "
+        "computer.press alone. computer.click and every computer.text primitive (move_to, locate, segment, "
+        "back_project, set_gripper, ...) are disabled and return ERROR. You cannot measure or send coordinates: "
+        "look at the video, choose a direction, press one key, look again.\n"
+        f"Only these arms and cameras exist on this station: ARMS={cls.ARMS!r}; "
+        f"1280x720 RGB (left,top,width,height): {layout}.\n"
+        f"Keys (one computer.press per command; they move the {arm} grasp point, directions are those of the "
+        "cam_head image):\n"
+        f"- BIG steps, {cm:.0f} cm: 4 = image left, 6 = image right, 8 = image top, 2 = image bottom, "
+        "9 = up, 3 = down.\n"
+        f"- SMALL steps: Left/Right/Up/Down arrows = {JOG_XY_M * 100:.0f} cm towards that side of the image; "
+        f"PageUp/PageDown = {JOG_Z_M * 100:.0f} cm up/down.\n"
+        f"- [ and ] turn the gripper {JOG_YAW_DEG:.0f} deg about its pointing direction (yaw +/-).\n"
+        f"- {left}E opens and D closes the right gripper; H = home; S = read the state.\n"
+        "Moves keep the gripper command, so a held object stays held.\n"
+        f"{_LOOK}"
+    )
+
+
 def build_instruction(
     cls: type[RobotBase],
     card: TaskCard | None,
@@ -284,10 +363,11 @@ def build_instruction(
     task: str = "",
     max_turns: int | None = None,
     episode_end: str = "finish",
+    control: str = "full",
 ) -> str:
     """Render Coder's live reference and judging rules, with the SimPipe input contract."""
     check_episode_end(episode_end)
-    sections = [api_reference(cls)]
+    sections = [api_reference(cls)] if control == "full" else []
     if card is not None:
         # Initial views arrive on video, not as attachments to a Python conversation.
         sections.append(render_card(replace(card, images={}), max_calls=None, episode_end=episode_end))
@@ -299,7 +379,8 @@ def build_instruction(
         if episode_end == "evaluator"
         else "No success signal is exposed. You must finish; if a budget runs out, finish on the next reply."
     )
-    sections.append(
+    restricted = {"keys": lambda: _keys_only_controls(cls, layout), "gui": lambda: _panel_controls(cls)}
+    controls = restricted[control]() if control in restricted else (
         f"# Skydive controls: {cls.NAME}\n"
         f"Only these arms and cameras exist on this station: ARMS={cls.ARMS!r}; "
         f"1280x720 RGB (left,top,width,height): {layout}.\n"
@@ -315,7 +396,9 @@ def build_instruction(
         "Read input.text.append JSON (pyrua.result, command_id, results, xyz_m if measured, state). "
         "Wait for feedback before the next action. Replan after ERROR, BLOCKED, MISSED, EMPTY or TRUNCATED. "
         "SUCCESS means the call worked, not that the task is solved. Ink only annotates.\n"
-        f"{budget}{ending} End with a standalone computer.text: "
+    )
+    sections.append(
+        f"{controls}{budget}{ending} End with a standalone computer.text: "
         "finish(status='success', summary='what you achieved'); status: success, failure or stuck.\n"
         f"Task: {task}"
     )
@@ -325,7 +408,7 @@ def build_instruction(
 class SkydiveRuntime:
     """Bind only the current Coder surface; robot guards, state and ledger remain authoritative."""
 
-    def __init__(self, robo: RobotBase, *, should_stop=None):
+    def __init__(self, robo: RobotBase, *, should_stop=None, control="full"):
         self.robo = robo
         self.name = robo.NAME
         self.state = _plain(robo.state())
@@ -340,9 +423,16 @@ class SkydiveRuntime:
             for name, member in _members(type(robo)).items()
         }
         self.shortcuts = _shortcuts(type(robo))
-        self.hud = HudCanvas(robo.CAMERAS)
+        if control not in CONTROLS:
+            raise ValueError(f"control must be one of {CONTROLS}, not {control!r}")
+        self.control = control
+        self.hud = (PanelCanvas if control == "gui" else HudCanvas)(robo.CAMERAS)
         self.cursor = (SIZE[0] // 2, SIZE[1] // 2)
-        self.tool_names = ", ".join(self.tools)
+        # The restricted modes keep the native tools for the key handlers but hide them from the agent.
+        full = control == "full"
+        self.text_tools = self.tools if full else {"task": self.tools["task"]}
+        self.jog_keys = _JOG_KEYS if full else {**_JOG_KEYS, **_BIG_JOG_KEYS}
+        self.tool_names = ", ".join(self.text_tools)
         self.calls = Counter()
         self._screen_axes_cache = None
         self.system2 = None
@@ -362,7 +452,12 @@ class SkydiveRuntime:
     def instruction(self, task=None, *, card=None, max_turns=None, episode_end="finish"):
         self.task_text = card.task_language if card is not None else task or self.task_text
         text = build_instruction(
-            type(self.robo), card, task=self.task_text, max_turns=max_turns, episode_end=episode_end
+            type(self.robo),
+            card,
+            task=self.task_text,
+            max_turns=max_turns,
+            episode_end=episode_end,
+            control=self.control,
         )
         return f"{text}\n{SYSTEM2_INSTRUCTION}" if self.system2 else text
 
@@ -406,31 +501,48 @@ class SkydiveRuntime:
         camera, row, col = self.hud.camera_pixel(x, y)
         return "back_project", dict(row=row, col=col, camera=camera)
 
+    def _decode_key(self, key):
+        """The one meaning of a key, whether it was pressed or clicked as a panel button."""
+        if key == "s":
+            return "state", {}
+        if key in ("h", "home"):
+            return "home", {"arm": "both" if len(self.robo.ARMS) == 2 else "right"}
+        if key in ("q", "a", "e", "d"):
+            arm = "left" if key in ("q", "a") else "right"
+            if arm not in self.robo.ARMS:
+                raise ValueError(f"no {arm} gripper")
+            command = self.robo.OPEN if key in ("q", "e") else self.robo.CLOSE
+            return "set_gripper", dict(arm=arm, gripper=command)
+        if key in self.jog_keys:
+            return "jog", {"key": key}
+        if key in _NOOP_KEYS:
+            return None, {"gesture": f"press:{key}"}
+        return None
+
     def _decode(self, command):
         kind = command["type"]
         if kind in ("computer.move", "computer.hover"):
             return None, {"gesture": kind, "cursor": list(self._move_cursor(command))}
         if kind == "computer.click":
+            if self.control == "keys":
+                raise ValueError("computer.click is disabled in keys-only mode; use computer.press")
+            if self.control == "gui":
+                x, y = self._move_cursor(command)
+                button = self.hud.button_at(x, y)
+                if button is None:
+                    raise ValueError(f"no button at ({x}, {y}); click a button in the panel at the bottom")
+                self.hud.pressed, self.hud.note = button.name, "moving..."
+                return self._decode_key(button.key)
             return self._project(command)
         if kind == "computer.press":
             key = command.get("key") or command.get("character")
             if not isinstance(key, str):
                 raise ValueError("expected a key")
-            key = key.lower()
-            if key == "s":
-                return "state", {}
-            if key in ("h", "home"):
-                return "home", {"arm": "both" if len(self.robo.ARMS) == 2 else "right"}
-            if key in ("q", "a", "e", "d"):
-                arm = "left" if key in ("q", "a") else "right"
-                if arm not in self.robo.ARMS:
-                    raise ValueError(f"no {arm} gripper")
-                command = self.robo.OPEN if key in ("q", "e") else self.robo.CLOSE
-                return "set_gripper", dict(arm=arm, gripper=command)
-            if key in _JOG_KEYS:
-                return "jog", {"key": key}
-            if key in _NOOP_KEYS:
-                return None, {"gesture": f"press:{key}"}
+            if self.control == "gui" and key.lower() != "s":  # S only reads the state (loopback check)
+                raise ValueError("computer.press is disabled; click a button in the panel at the bottom")
+            decoded = self._decode_key(key.lower())
+            if decoded is not None:
+                return decoded
         if kind == "computer.ink":
             return None, {"gesture": kind, "note": "Annotation only; continue robot actions."}
         if kind in _NOOP_TYPES:
@@ -455,7 +567,7 @@ class SkydiveRuntime:
         return self._screen_axes_cache
 
     def _jog(self, key):
-        kind, amount = _JOG_KEYS[key]
+        kind, amount = self.jog_keys[key]
         arm = _jog_arm(self.robo.ARMS)
         st = _plain(self.robo.state())[arm]
         tcp = list(st["tcp_pos"])
@@ -470,7 +582,8 @@ class SkydiveRuntime:
             else:
                 right, down = self._screen_axes()
                 sx, sy = amount
-                delta = [JOG_XY_M * (sx * right[i] + sy * down[i]) for i in (0, 1)] + [0.0]
+                size = BIG_JOG_M if key in _BIG_JOG_KEYS else JOG_XY_M
+                delta = [size * (sx * right[i] + sy * down[i]) for i in (0, 1)] + [0.0]
             target = [tcp[i] + delta[i] for i in range(3)]
             result = self.tools["move_to"](xyz=target, arm=arm, gripper=0, path="line")
             info.update(delta_m=[round(d, 4) for d in delta])
@@ -517,7 +630,13 @@ class SkydiveRuntime:
             elif finish_only or self.stopped:
                 raise ValueError("the episode is over; only finish is allowed")
             elif command["type"] == "computer.text":
-                name, args = parse_call(text, self.tools)
+                try:
+                    name, args = parse_call(text, self.text_tools)
+                except ValueError as exc:
+                    if self.control != "full":
+                        use = "computer.press" if self.control == "keys" else "the panel buttons"
+                        raise ValueError(f"computer.text primitives are disabled; use {use}") from exc
+                    raise
             else:
                 name, args = self._decode(command)
             if name is None:
@@ -526,7 +645,7 @@ class SkydiveRuntime:
             else:
                 value = self._execute(name, args)
                 response["results"].append({"method": name, "value": value})
-                self.status, xyz = _result(name, value)
+                self.status, xyz = _result(name, value, args)
                 if xyz is not None:
                     response["xyz_m"] = xyz
                 if self.status == "TRUNCATED" or (
@@ -569,6 +688,9 @@ class SkydiveRuntime:
             )
         finally:
             applied = self.status == "SUCCESS"
+            if self.control == "gui" and self.hud.note == "moving...":
+                self.hud.note = response["button_result"] = self.status
+                response["button"] = self.hud.pressed
             pipe.event({"type": "sim.result", "command_id": cid, "succeeded": applied})
         self.turns += 1
         response.update(status=self.status, succeeded=applied)
@@ -661,7 +783,14 @@ def _interact(runtime, pipe, video, output, prompt, context, deadline, max_turns
                 pipe,
                 f"Task: {runtime.task_text}\nAvailable primitives: {runtime.tool_names}\n"
                 f"State: {json.dumps(_compact_state(runtime.state), ensure_ascii=False)}\n"
-                "Act with computer.click, computer.press or computer.text. Do not wait for user input.",
+                + (
+                    {
+                        "full": "Act with computer.click, computer.press or computer.text.",
+                        "keys": "Act with computer.press only.",
+                        "gui": "Act by clicking the panel buttons only.",
+                    }[runtime.control]
+                    + " Do not wait for user input."
+                ),
             )
             if pipe.loopback:
                 _observe(pipe)
@@ -712,7 +841,7 @@ def _interact(runtime, pipe, video, output, prompt, context, deadline, max_turns
                     )
                 )
                 print(json.dumps(reply, allow_nan=False, ensure_ascii=False), file=log, flush=True)
-                if runtime.state["step"] != events[-1]["step"]:
+                if runtime.state["step"] != events[-1]["step"] or runtime.control == "gui":
                     video.publish(i420(runtime.frame()))
                 record()
                 if pipe.loopback or finish_only:
@@ -743,7 +872,8 @@ def run_skydive_agent(
         raise ValueError("positive time and turn budgets required")
     output = Path(out_dir)
     output.mkdir(parents=True, exist_ok=True)
-    runtime = SkydiveRuntime(robo, should_stop=should_stop)
+    control = os.environ.get("PYRUA_SKYDIVE_CONTROL", "full")
+    runtime = SkydiveRuntime(robo, should_stop=should_stop, control=control)
     if os.environ.get("PYRUA_SYSTEM2") == "codex":
         if card is not None:
             runtime.task_text = card.task_language
@@ -786,6 +916,7 @@ def run_skydive_agent(
     (output / "timeline.json").write_text(json.dumps(timeline, allow_nan=False), encoding="utf-8")
     return dict(
         runtime="skydive",
+        control=control,
         status=status,
         reason=reason,
         prompt=prompt,

@@ -1,4 +1,5 @@
 # Copyright 2026 PyRUA-Lean Contributors. Licensed under the Apache License, Version 2.0.
+# Modified in the linus106-bit fork (2026-12): PanelCanvas, an on-screen button panel.
 """Full-bleed camera pixels for the 720p media track. Metadata travels only on SCTP."""
 
 from __future__ import annotations
@@ -7,7 +8,7 @@ from dataclasses import dataclass
 from math import isqrt
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 SIZE = (1280, 720)
 
@@ -129,4 +130,110 @@ class HudCanvas:
                 source = source.resize((w, h), Image.Resampling.BILINEAR)
             canvas.paste(source, (x, y))
         self.regions = regions
+        return canvas
+
+
+PANEL_TOP = 480
+
+
+@dataclass(frozen=True)
+class Button:
+    """One panel button. ``key`` is the keyboard shortcut it stands for; ``rect`` is half-open."""
+
+    name: str
+    key: str
+    rect: tuple[int, int, int, int]
+    text: tuple[str, ...]
+    arrow: str = ""
+
+
+def _cell(col, row, cols=1):
+    return (4 + 106 * col, 484 + 78 * row, 106 * cols - 6, 72)
+
+
+BUTTONS = (
+    Button("BIG LEFT", "4", _cell(0, 1), ("10 cm",), "left"),
+    Button("BIG RIGHT", "6", _cell(2, 1), ("10 cm",), "right"),
+    Button("BIG TOP", "8", _cell(1, 0), ("10 cm",), "up"),
+    Button("BIG BOTTOM", "2", _cell(1, 2), ("10 cm",), "down"),
+    Button("SMALL LEFT", "left", _cell(3, 1), ("2 cm",), "left"),
+    Button("SMALL RIGHT", "right", _cell(5, 1), ("2 cm",), "right"),
+    Button("SMALL TOP", "up", _cell(4, 0), ("2 cm",), "up"),
+    Button("SMALL BOTTOM", "down", _cell(4, 2), ("2 cm",), "down"),
+    Button("RAISE 10", "9", _cell(6, 0), ("RAISE", "10 cm")),
+    Button("LOWER 10", "3", _cell(6, 2), ("LOWER", "10 cm")),
+    Button("RAISE 1", "pageup", _cell(7, 0), ("RAISE", "1 cm")),
+    Button("LOWER 1", "pagedown", _cell(7, 2), ("LOWER", "1 cm")),
+    Button("TURN +15", "[", _cell(8, 0), ("TURN", "+15 deg")),
+    Button("TURN -15", "]", _cell(9, 0), ("TURN", "-15 deg")),
+    Button("OPEN", "e", _cell(10, 0, 2), ("OPEN GRIPPER",)),
+    Button("CLOSE", "d", _cell(10, 1, 2), ("CLOSE GRIPPER",)),
+    Button("HOME", "h", _cell(10, 2, 2), ("HOME",)),
+)
+_LABELS = (
+    (_cell(1, 1), ("MOVE", "BIG")),
+    (_cell(4, 1), ("MOVE", "SMALL")),
+    (_cell(6, 1, 2), ("HEIGHT",)),
+)
+_STATUS = _cell(8, 1, 2)[:2] + (206, 150)
+
+
+def _centred(draw, rect, lines, font, fill):
+    x, y, w, h = rect
+    top = y + (h - 24 * len(lines)) / 2 + 12
+    for i, line in enumerate(lines):
+        draw.text((x + w / 2, top + 24 * i), line, font=font, fill=fill, anchor="mm")
+
+
+def _arrow(draw, x, y, way, fill):
+    dx, dy = {"left": (-1, 0), "right": (1, 0), "up": (0, -1), "down": (0, 1)}[way]
+    tip = (x + 15 * dx, y + 15 * dy)
+    base = (x - 11 * dx, y - 11 * dy)
+    draw.polygon(
+        [tip, (base[0] + 14 * dy, base[1] + 14 * dx), (base[0] - 14 * dy, base[1] - 14 * dx)], fill=fill
+    )
+
+
+class PanelCanvas(HudCanvas):
+    """Cameras in the upper two thirds, robot buttons below. Used by the click-only control mode."""
+
+    def __init__(self, cameras):
+        super().__init__(cameras)
+        self.slots = {
+            cam: (x, y * PANEL_TOP // SIZE[1], w, h * PANEL_TOP // SIZE[1])
+            for cam, (x, y, w, h) in self.slots.items()
+        }
+        self.pressed = ""
+        self.note = ""
+        self._font = ImageFont.load_default(17)
+
+    def button_at(self, x, y) -> Button | None:
+        for button in BUTTONS:
+            left, top, w, h = button.rect
+            if left <= x < left + w and top <= y < top + h:
+                return button
+        return None
+
+    def render(self, images) -> Image.Image:
+        canvas = super().render(images)
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([0, PANEL_TOP, SIZE[0], SIZE[1]], fill=(24, 26, 32))
+        for rect, lines in _LABELS:
+            _centred(draw, rect, lines, self._font, (150, 156, 170))
+        for button in BUTTONS:
+            x, y, w, h = button.rect
+            on = button.name == self.pressed
+            draw.rounded_rectangle(
+                [x, y, x + w - 1, y + h - 1],
+                radius=10,
+                fill=(222, 150, 40) if on else (58, 84, 130),
+                outline=(200, 210, 230),
+                width=2,
+            )
+            if button.arrow:
+                _arrow(draw, x + w / 2, y + 26, button.arrow, (255, 255, 255))
+                _centred(draw, (x, y + 40, w, h - 40), button.text, self._font, (255, 255, 255))
+            else:
+                _centred(draw, button.rect, button.text, self._font, (255, 255, 255))
+        _centred(draw, _STATUS, ["LAST BUTTON", self.pressed or "-", self.note or "-"], self._font, (225, 228, 235))
         return canvas

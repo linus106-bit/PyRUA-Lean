@@ -5,6 +5,8 @@
 # You may obtain a copy of the License at
 #
 #     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Modified in the linus106-bit fork (2026-12): an open stroke waits until the fingers have parted.
 
 """RoboDojo's tools on LIBERO's Panda: what is behind the robot ``libero_xpl``.
 
@@ -123,6 +125,9 @@ OPEN_FOR_HALF_TURN = 0.9
 #: A gripper stroke stops when the opening changes less than this in one action.
 GRIP_STILL = 0.004
 GRIP_MAX_ACTIONS = 16
+#: ... but an open is not over before the fingers read this open.  LIBERO's gripper command ramps:
+#: let go of a squeezed object, the fingers stay on it for some 3 to 5 actions before they part.
+GRIP_OPENED = 0.95
 #: After a close, an opening above this means the fingers stopped on something (RoboDojo's
 #: threshold; an empty close reads under 0.005 after its 14 actions).
 HOLD_MIN_OPENING = 0.01
@@ -641,7 +646,8 @@ def grip(session: Session, arm: str = ARM, gripper: float = 1, opening: float | 
         if outcome == "over":
             break
         now = scene.opening()
-        if steps >= 2 and abs(now - last) < GRIP_STILL:
+        parting = value < 0 and now < GRIP_OPENED  # still squeezing, or on the way open
+        if steps >= 2 and abs(now - last) < GRIP_STILL and not parting:
             break
         last = now
     if value == 0.0:
