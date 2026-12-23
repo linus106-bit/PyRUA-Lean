@@ -5,8 +5,9 @@ Opens its own Chrome window (temporary profile, nothing signed in). Mouse input 
 Chrome's debugging connection, so the Windows cursor stays free. Serves http://localhost:8767 only on this PC.
 Needs WSL with Google Chrome installed on Windows, and ffmpeg. Run it from the repository root in the LIBERO
 environment (docs/skydive/RECIPE.md); Skydive's runs go to runs/browser/. Close the window to stop the program.
-usage: python scripts/skydive/web_buttons.py [task] [--fake]
-       (--fake: scripted clicks instead of Skydive, no OpenAI connection)
+usage: python scripts/skydive/web_buttons.py [task] [--fake | --model NAME [--effort LEVEL]]
+       --fake: scripted clicks instead of Skydive, no OpenAI connection
+       --model: a turn-based model (step_model.py, through the Codex CLI) instead of Skydive
 """
 # ruff: noqa: E402, E501
 import base64
@@ -25,6 +26,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import button_window as P
+from step_model import StepModel
 
 from pyrualean.skydive.hud_canvas import BUTTONS, i420
 from pyrualean.skydive.sim_pipe import SimPipe, send_instruction
@@ -32,6 +34,19 @@ from pyrualean.skydive.sim_pipe import SimPipe, send_instruction
 FAKE = "--fake" in sys.argv
 if FAKE:
     sys.argv.remove("--fake")
+
+
+def _option(name, default):
+    if name not in sys.argv:
+        return default
+    i = sys.argv.index(name)
+    value = sys.argv[i + 1]
+    del sys.argv[i : i + 2]
+    return value
+
+
+MODEL, EFFORT = _option("--model", None), _option("--effort", "medium")
+WHO = "fake" if FAKE else MODEL or "skydive"
 P.PORT = 8767
 P.S.update(ai=False, presses=0, untrusted=0)
 CENTRE = {b.name: (b.rect[0] + b.rect[2] // 2, b.rect[1] + b.rect[3] // 2) for b in BUTTONS}
@@ -138,6 +153,11 @@ class Chrome:
     def js(self, code):
         return self.call("Runtime.evaluate", expression=code, returnByValue=True)["result"].get("value")
 
+    def centre(self, name):
+        """Where a button is on the page, in 1280x720 screen pixels."""
+        return self.js(f"(()=>{{const r=document.querySelector('[data-n=\"{name}\"]').getBoundingClientRect();"
+                       "return[(r.left+r.width/2)*1280/innerWidth,(r.top+r.height/2)*720/innerHeight]})()")
+
     def fit(self):
         """Make the page area 16:9 so the screen Skydive sees has no distortion."""
         w = self.call("Browser.getWindowForTarget", targetId=self.target)
@@ -213,8 +233,7 @@ class FakeSkydive:
             return
         t = self.plan.pop(0)
         if isinstance(t, str):
-            t = self.chrome.js(f"(()=>{{const r=document.querySelector('[data-n=\"{t}\"]').getBoundingClientRect();"
-                               "return[(r.left+r.width/2)*1280/innerWidth,(r.top+r.height/2)*720/innerHeight]})()")
+            t = self.chrome.centre(t)
         for c in ({"type": "computer.move", "x": {"absolute": t[0]}, "y": {"absolute": t[1]}}, {"type": "computer.click"}):
             self.n += 1
             self.q.put({"kind": "action", "command_id": f"f{self.n}", "command": c})
@@ -261,11 +280,15 @@ class Screen:
 
 def operate(chrome, screen, task):
     """One Skydive session on the page, until the page is graded."""
-    out = Path(f"runs/browser/{time.strftime('%m%d-%H%M%S')}-{'fake' if FAKE else 'skydive'}-t{task}").resolve()
+    out = Path(f"runs/browser/{time.strftime('%m%d-%H%M%S')}-{WHO}-t{task}").resolve()
     out.mkdir(parents=True)
     (out / "session.json").write_text(json.dumps({"context": CONTEXT}), encoding="utf-8")
-    link = FakeSkydive(chrome) if FAKE else SimPipe("freefall", timeout=1500, stderr_log=out / "freefall_stderr.log",
-                                                    session_config=out / "session.json")
+    if FAKE:
+        link = FakeSkydive(chrome)
+    elif MODEL:
+        link = StepModel(chrome, screen, P.S, ENGLISH[task], out, model=MODEL, effort=EFFORT, buttons=[*CENTRE, "FINISH"])
+    else:
+        link = SimPipe("freefall", timeout=1500, stderr_log=out / "freefall_stderr.log", session_config=out / "session.json")
     stop, inbox = threading.Event(), queue.Queue()
     movie = subprocess.Popen(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "1280x720", "-r", "10", "-i", "-",
                               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22", str(out / "browser.mp4")], stdin=subprocess.PIPE)
@@ -481,6 +504,8 @@ ENGLISH = [
     "put the yellow and white mug in the microwave and close it",
 ]
 P.PAGE = P.PAGE.replace("__ENGLISH__", json.dumps(ENGLISH))
+if MODEL:
+    P.PAGE = P.PAGE.replace("<span>Skydive</span>", f"<span>{MODEL}</span>").replace("Skydive에게", f"{MODEL}에게")
 P.Handler = Handler
 
 
