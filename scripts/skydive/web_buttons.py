@@ -5,6 +5,7 @@ Opens its own Chrome window (temporary profile, nothing signed in). Mouse input 
 Chrome's debugging connection, so the Windows cursor stays free. Serves http://localhost:8767 only on this PC.
 Needs WSL with Google Chrome installed on Windows, and ffmpeg. Run it from the repository root in the LIBERO
 environment (docs/skydive/RECIPE.md); Skydive's runs go to runs/browser/. Close the window to stop the program.
+The restart button, or the R key at any time, puts the same task back to its first scene and ends a running session.
 usage: python scripts/skydive/web_buttons.py [task] [--fake | --model NAME [--effort LEVEL]]
        --fake: scripted clicks instead of Skydive, no OpenAI connection
        --model: a turn-based model (step_model.py, through the Codex CLI) instead of Skydive
@@ -406,13 +407,14 @@ P.PAGE = """<!doctype html><html lang="ko"><meta charset="utf-8"><title>Skydive 
 .b{border:2px solid #c8d2e6;border-radius:10px;background:#3a5482;color:#fff;font:inherit;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15;padding:0}
 .b b{font-size:18px}.b i{font-style:normal;font-size:14px}.b:hover{background:#5474b0}.b:active{background:#de9628;transform:scale(.94)}.b.on{background:#de9628}
 .lab{display:flex;align-items:center;justify-content:center;color:#969caa;font-size:14px}
+#rst{border:1px solid #969caa;border-radius:10px;background:#444b5a;color:#fff;font:inherit;font-size:15px}
 #over{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;background:#000b;font-size:28px;font-weight:700;white-space:pre-line}
 #cur{position:absolute;left:0;top:0;z-index:9;pointer-events:none;display:none}#cur span{position:absolute;left:20px;top:22px;background:#e8463c;color:#fff;font:700 14px "Malgun Gothic",sans-serif;padding:1px 8px;border-radius:8px}
 .ring{position:absolute;z-index:8;width:16px;height:16px;margin:-8px;border:3px solid #ff5a4c;border-radius:50%;pointer-events:none;animation:r .45s ease-out forwards}@keyframes r{to{transform:scale(4.5);opacity:0}}
 </style><div id="root"><div id="top"><span id="task"></span><span id="st"></span><span id="sp"></span>
 <select id="sel"></select><button id="ai">Skydive에게 맡기기</button><button id="fin" data-n="FINISH">FINISH 끝내고 채점</button></div>
 <div id="view"><img id="img"><div id="over"></div></div>
-<div id="pad">__GRID__<div class="lab" style="grid-area:2/2">MOVE BIG</div><div class="lab" style="grid-area:2/5">MOVE SMALL</div><div class="lab" style="grid-area:2/7/3/9">HEIGHT</div></div>
+<div id="pad">__GRID__<div class="lab" style="grid-area:2/2">MOVE BIG</div><div class="lab" style="grid-area:2/5">MOVE SMALL</div><div class="lab" style="grid-area:2/7/3/9">HEIGHT</div><button id="rst" style="grid-area:1/1" title="같은 작업을 처음 장면부터 (R 키)">↺ 다시 시작</button></div>
 <div id="cur"><svg width="26" height="32" viewBox="0 0 26 32"><path d="M2 2v23l6-5 4 9 5-2-4-9h8z" fill="#fff" stroke="#111" stroke-width="2"/></svg><span>Skydive</span></div></div>
 <script>
 const $=i=>document.getElementById(i),T=__TASKS__;let s={v:-1,frame:-1},k=1;
@@ -422,12 +424,14 @@ const post=(p,b)=>fetch(p,{method:'POST',headers:{'Content-Type':'application/js
 document.querySelectorAll('[data-n]').forEach(b=>b.onclick=e=>post('/press',{name:b.dataset.n,trusted:e.isTrusted}));
 $('ai').onclick=()=>post('/skydive',{task:+$('sel').value});
 $('sel').onchange=()=>post('/start',{task:+$('sel').value,limit:520,who:'human'});
+const again=()=>{if(s.phase&&s.phase!=='loading')post('/start',{task:s.task,limit:520,who:'human'})};$('rst').onclick=again;
+addEventListener('keydown',e=>{if(e.code==='KeyR'&&!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey)again()});
 addEventListener('mousemove',e=>{$('cur').style.transform='translate('+(e.clientX/k-2)+'px,'+(e.clientY/k-2)+'px)'});
 addEventListener('mousedown',e=>{if(!s.ai)return;const r=document.createElement('div');r.className='ring';r.style.left=e.clientX/k+'px';r.style.top=e.clientY/k+'px';$('root').append(r);setTimeout(()=>r.remove(),500)});
 function show(n){if(n.frame!==s.frame&&n.frame)$('img').src='/frame.jpg?f='+n.frame;if(n.task!==s.task)$('sel').value=n.task;s=n;const play=n.phase==='playing';
  $('task').textContent='TASK: '+(n.instruction||E[n.task])+(n.ai?'':'\\n'+T[n.task]);
  $('st').textContent=n.busy?'움직이는 중 MOVING':[n.last,n.status,n.detail].filter(Boolean).join(' · ')||'READY';$('st').className=n.busy||['SUCCESS','READY',''].includes(n.status)?'':'bad';
- $('sp').textContent=n.steps+' / '+n.limit+' steps';$('cur').style.display=n.ai?'block':'none';$('sel').style.display=$('ai').style.display=n.ai?'none':'';$('ai').disabled=n.phase==='loading';
+ $('sp').textContent=n.steps+' / '+n.limit+' steps';$('cur').style.display=n.ai?'block':'none';$('sel').style.display=$('ai').style.display=$('rst').style.display=n.ai?'none':'';$('ai').disabled=n.phase==='loading';
  document.querySelectorAll('.b').forEach(b=>b.classList.toggle('on',n.busy&&b.dataset.n===n.last));
  const m=n.phase==='loading'?'시뮬레이터를 준비하는 중입니다…':n.phase==='done'?(n.error?'오류: '+n.error:n.verdict?'성공! SUCCESS':'실패 · 작업이 끝나지 않았습니다'):'';
  $('over').textContent=m;$('over').style.display=m?'flex':'none'}

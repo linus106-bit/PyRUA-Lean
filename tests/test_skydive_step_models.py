@@ -120,7 +120,17 @@ live = object.__new__(L.Live)
 live.link = type("Link", (), {"event": lambda self, e: sent.append(e), "append": lambda self, t: sent.append(json.loads(t))})()
 live.answer({"command_id": "c1"}, "SUCCESS")
 assert sent[0]["succeeded"] and sent[1]["job"] == ["first", "second"]
-L.CONTEXT.format(ix=0, ix2=1, iy=0, iy2=1, base=[0], tcp=[0], history="")
+L.CONTEXT.format(ix=0, ix2=1, iy=0, iy2=1, base=[0], heading=90, tcp=[0], history="")
+assert K.under(100, 100) == ("view", 100, 100) and K.under(1012, 8) == ("wrist", 0, 0) and K.under(1271, 267)[0] == "wrist"
+north = [0, 0, 0.5**0.5, 0.5**0.5]  # facing +y
+at = lambda x, y, q=north: {"base_pos": [x, y, 0.7], "base_quat": q}
+went = lambda name, kw, end: K.driven(name, kw, at(0, 0), end)[1]
+assert abs(K.heading(north) - 90) < 1e-6
+assert not went("move_base", {"forward": 1.0}, at(0, 0.3)) and went("move_base", {"forward": 1.0}, at(0, 0.01))
+assert not went("move_base", {"lateral": 1.0}, at(-0.3, 0)) and went("move_base", {"lateral": 1.0}, at(0.3, 0))
+assert went("move_base", {"turn": 1.0}, at(0, 0)) and not went("move_base", {"turn": 1.0}, at(0, 0, [0, 0, 0.9, 0.436]))
+assert not went("move_base", {}, at(0, 0))
+assert not went("navigate_to", {"xy": [1, 1]}, at(1, 0.99)) and went("navigate_to", {"xy": [1, 1]}, at(1, 0.5))
 """
 
 

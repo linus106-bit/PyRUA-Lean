@@ -38,19 +38,26 @@ It does not move the robot. This is how you find positions. Measure again after 
   robo.move_to([x, y, z], pitch=90, yaw=0, roll=0)   move the grasp point (the middle of the finger pads) there in a straight line. \
 pitch=90 points straight down; yaw turns the fingers. Always give pitch, yaw and roll. path='joint' swings the joints instead.
   robo.set_gripper('right', -1) opens, robo.set_gripper('right', 1) closes; the answer says holding true or false.
-  robo.home()   back to the starting pose.   robo.move_base(forward=0.5, lateral=0.5, turn=0.0)   drive the base a little (values -1 to 1).
+  robo.home()   the arm back to its starting pose; the base stays.
+  robo.navigate_to([x, y])   drive the wheels in a straight line until the base stands at that floor point. The base keeps facing the same way.
+  robo.move_base(forward=1.0, lateral=0.0, turn=0.0)   one small wheel step, values -1 to 1: forward=1 is about 30 cm ahead, lateral=1 about 30 cm \
+to the left, turn=1 about 40 degrees to the left. Use one of the three at a time.
   robo.state()   read the pose.
   say('...')   one short friendly sentence to the person, in the person's language, while you go on working.
   wait('...')   the job is done, or you need an answer: tell the person in one short sentence. Then do nothing until the next PERSON line.
 - computer.press does nothing.
-World frame: metres, z up. The base starts at {base}, the grasp point at {tcp}.
+World frame: metres, z up. The base is at {base} and faces {heading} degrees (0 is +x, 90 is +y); the grasp point is at {tcp}.
 
 # How to work
 Start every new job with one say(...), so that the person knows you understood. Then measure the target, move about 15 cm above it with the \
 gripper open, go down so that the fingers are around it (z at or slightly below the measured top), close, raise 15 cm and look whether it \
 came along. To put something down, move above the place, go down, open, then raise the gripper about 25 cm. Wait for pyrua.result after \
 every action and look at the picture before the next one. BLOCKED means something is in the way: stay below shelves and wall cabinets; after \
-two BLOCKED results go home and take another way. EMPTY means the gripper closed on nothing: open, measure again, correct. When the job is \
+two BLOCKED results go home and take another way. \
+The arm reaches about 70 cm from the base: for anything farther, or when the person asks you to go somewhere, drive. Raise the arm first. Pick a \
+free floor point about 60 cm in front of the thing (never its own position) and navigate_to it, then turn to face it with move_base. Nothing avoids \
+obstacles for you: if a drive is BLOCKED, back off and go around in several straight drives. The camera moves with the base, so measure again \
+after every drive. To look for something you cannot see, turn. EMPTY means the gripper closed on nothing: open, measure again, correct. When the job is \
 done, call wait(...).
 {history}"""
 
@@ -153,11 +160,7 @@ def record():
 
 
 def measure(x, y):
-    ix, iy, side = K.INSET
-    if ix <= x < ix + side and iy <= y < iy + side:
-        k = K.WRIST[1] / side
-        return K.surface("wrist", (x - ix) * k, (y - iy) * k)
-    return K.surface("view", x, y)
+    return K.surface(*K.under(x, y))
 
 
 def converse(kit, robo, reference, run, args):
@@ -170,7 +173,7 @@ def converse(kit, robo, reference, run, args):
             K.note("robot", str(text), did="wait", seconds=0)
         return {"waiting": True}
 
-    tools = {**{name: getattr(robo, name) for name in K.TOOLS}, "say": say, "wait": wait}
+    tools = {**K.tools_of(robo, kit, run), "say": say, "wait": wait}
     recorder = threading.Thread(target=record, daemon=True)
     recorder.start()
     ix, iy, side = K.INSET
@@ -186,7 +189,7 @@ def converse(kit, robo, reference, run, args):
                 if live is None:
                     K.update(phase="connecting")
                     s = R._round4(R._plain(robo.state()))
-                    context = CONTEXT.format(ix=ix, ix2=ix + side, iy=iy, iy2=iy + side, base=s.get("base_pos"), tcp=s["right"]["tcp_pos"],
+                    context = CONTEXT.format(ix=ix, ix2=ix + side, iy=iy, iy2=iy + side, base=s.get("base_pos"), heading=round(K.heading(kit.motion.state()["base_quat"])), tcp=s["right"]["tcp_pos"],
                                              history=f"\n# Earlier in this conversation (oldest first)\n{history[-6000:]}" if len(K.S["log"]) > 2 else "")
                     t = time.monotonic()
                     live = Live(args.fake, context)
@@ -262,7 +265,7 @@ def converse(kit, robo, reference, run, args):
                     status, _ = R._result(name, value, kwargs)
                     if run.stopped:
                         run.stopped, status = False, "STOPPED by a new PERSON message; the arm holds its position"
-                    keep = {k: v for k, v in R._round4(value).items() if v is not None and k in ("final_xyz", "pitch", "yaw", "dist_to_target_m", "reached", "blocked", "ik_error", "holding", "opening", "width_m", "base_pos", "right")}
+                    keep = {k: v for k, v in R._round4(value).items() if v is not None and k in ("final_xyz", "pitch", "yaw", "dist_to_target_m", "reached", "blocked", "ik_error", "holding", "opening", "width_m", "base_pos", "moved_m", "turned_deg", "heading_deg", "right")}
                     if name not in ("say", "wait", "state"):
                         K.note("result", f"{status} {json.dumps(keep)}")
                         K.settle(kit)
